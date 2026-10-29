@@ -1,10 +1,15 @@
-name: Release
+name: Claudeix Windows Release
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build (for example v0.2.3)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -13,143 +18,93 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  create-release:
+  prepare:
     runs-on: ubuntu-22.04
     outputs:
+      tag: ${{ steps.version.outputs.tag }}
       release_id: ${{ steps.create_release.outputs.id }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve release tag
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          [[ "$tag" == v* ]] || { echo "Release tag must start with v"; exit 1; }
+          package_version=$(node -p "require('./package.json').version")
+          tauri_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          cargo_version=$(grep '^version = ' src-tauri/Cargo.toml | head -1 | cut -d'"' -f2)
+          expected="v${package_version}"
+          [[ "$tag" == "$expected" ]] || { echo "tag $tag does not match package version $expected"; exit 1; }
+          [[ "$tauri_version" == "$package_version" && "$cargo_version" == "$package_version" ]] || { echo "version metadata mismatch"; exit 1; }
+          git rev-parse "$tag" >/dev/null 2>&1 || { echo "tag $tag is not present in checkout"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Create draft release
         id: create_release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          name: ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
+          name: Claudeix ${{ steps.version.outputs.tag }}
+          tag_name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
 
-  release:
-    needs: create-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: "macos-latest"
-            args: "--target aarch64-apple-darwin --bundles app,dmg"
-          - platform: "macos-latest"
-            args: "--target x86_64-apple-darwin --bundles app,dmg"
-          - platform: "ubuntu-22.04"
-            args: "--bundles appimage,deb,rpm"
-          - platform: "windows-latest"
-            args: "--bundles nsis,msi"
-            includeRelease: true
-
-    runs-on: ${{ matrix.platform }}
-    env:
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux build dependencies
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-      - name: Setup Node
-        uses: actions/setup-node@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Add macOS build target
-        if: matrix.platform == 'macos-latest'
-        run: rustup target add ${{ contains(matrix.args, 'aarch64') && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
-
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Import Apple certificate
-        if: matrix.platform == 'macos-latest' && env.APPLE_CERTIFICATE != ''
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          echo "$APPLE_CERTIFICATE" | base64 --decode > /tmp/cert.p12
-          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security import /tmp/cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" build.keychain
-
-      - name: Build and release (Windows creates the GitHub release)
-        if: matrix.includeRelease
+      - name: TypeScript check
+        run: pnpm exec tsc --noEmit
+      - name: Frontend unit tests
+        run: pnpm test:unit
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked
+      - name: Build and upload Windows assets
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # optional Windows code signing (set the secrets to enable)
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          # The cc-no-brepro wrapper path is resolved by src-tauri/.cargo/config.toml
-          # via `relative = true`, so no CC_/CXX_ override is needed here.
         with:
           projectPath: .
-          releaseId: ${{ needs.create-release.outputs.release_id }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           includeRelease: true
-          args: ${{ matrix.args }}
-
-      - name: Build and upload (macOS / Linux)
-        if: ${{ !matrix.includeRelease }}
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # macOS signing + notarization
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          args: "--bundles nsis,msi"
+      - name: Upload portable executable
+        uses: actions/upload-artifact@v4
         with:
-          projectPath: .
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: ${{ matrix.args }}
+          name: Claudeix-windows-exe-${{ needs.prepare.outputs.tag }}
+          path: src-tauri/target/release/claudeix.exe
+          if-no-files-found: error
 
-  publish-release:
-    needs: release
+  publish:
+    needs: [prepare, build-windows]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download all release assets
+      - name: Publish verified draft release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p artifacts
-          gh release download "${{ github.ref_name }}" -D artifacts --repo MarshallEriksen-Neura/pi-agent-desktop
-
-      - name: Generate latest.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view "${{ github.ref_name }}" --repo MarshallEriksen-Neura/pi-agent-desktop --json body,publishedAt > meta.json
-          python3 .github/scripts/generate_updater_manifest.py \
-            --assets-dir artifacts \
-            --repo MarshallEriksen-Neura/pi-agent-desktop \
-            --release-tag "${{ github.ref_name }}" \
-            --metadata-json meta.json \
-            --output latest.json
-
-      - name: Upload latest.json and publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: latest.json
-          make_latest: true
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest
