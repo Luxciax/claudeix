@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import { api } from "@/lib/tauri-api";
 import { modelRef } from "@/lib/pi/model-scope";
+import { applyModelSync, type ModelDiscovery, type ModelSyncSelection } from "./model-sync";
 
 export const CLAUDE_API_TYPES = [
   "anthropic-messages",
@@ -64,7 +65,8 @@ interface ClaudeModelsStore {
     newProviderId: string,
     model: ClaudeCustomModelDef,
   ) => Promise<void>;
-  fetchModels: (baseUrl: string, api: string, apiKey?: string) => Promise<string[]>;
+  fetchModels: (baseUrl: string, api: string, apiKey?: string) => Promise<ModelDiscovery>;
+  syncModels: (providerId: string, expectedRevision: string, discovery: ModelDiscovery, selection: ModelSyncSelection) => Promise<void>;
 }
 
 const EMPTY: ClaudeModelsCatalog = {
@@ -229,6 +231,18 @@ export const useClaudeModels = create<ClaudeModelsStore>((set, get) => ({
     const oldRef = modelRef(oldProviderId, oldModelId);
     const newRef = modelRef(newProviderId, model.id);
     next.enabledModels = next.enabledModels.map((entry) => (entry === oldRef ? newRef : entry));
+    await save(next, set, get);
+  },
+
+  syncModels: async (providerId, expectedRevision, discovery, selection) => {
+    requireReady(get());
+    if (get().revision !== expectedRevision) throw new Error("配置已变化，请重新拉取模型并预览");
+    const next = structuredClone(get().data);
+    const provider = next.providers[providerId];
+    if (!provider) throw new Error("Provider 已不存在");
+    provider.models = applyModelSync(provider.models, discovery, selection);
+    const removed = new Set(selection.remove.map(id => modelRef(providerId, id)));
+    next.enabledModels = next.enabledModels.filter(ref => !removed.has(ref));
     await save(next, set, get);
   },
 

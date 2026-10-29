@@ -66,3 +66,26 @@ it("preserves unknown catalog fields through a normal edit", async () => {
   await useClaudeModels.getState().setEnabledModels([]);
   expect(JSON.parse(bridge.writeClaudeModels.mock.calls[0][0]).extension).toEqual({ keep: true });
 });
+
+it("syncs only the selected provider and saves once with the preview revision", async () => {
+  const data = catalog();
+  data.providers.a.models = [{ id: "x", provenance: "discovered" } as never];
+  data.providers.b.models = [{ id: "x" } as never];
+  useClaudeModels.setState({ data });
+  await useClaudeModels.getState().syncModels("a", "r1", { models: [{ id: "new" }], complete: true }, { add: ["new"], remove: ["x"], updateMetadata: false });
+  expect(bridge.writeClaudeModels).toHaveBeenCalledOnce();
+  expect(bridge.writeClaudeModels.mock.calls[0][1]).toBe("r1");
+  expect(useClaudeModels.getState().data.enabledModels).toEqual(["b/x"]);
+  expect(useClaudeModels.getState().data.providers.b.models).toEqual([{ id: "x" }]);
+});
+
+it("rejects a stale preview without writing and keeps state on save failure", async () => {
+  const before = structuredClone(useClaudeModels.getState().data);
+  const discovery = { models: [{ id: "new" }], complete: true };
+  const selection = { add: ["new"], remove: [], updateMetadata: false };
+  await expect(useClaudeModels.getState().syncModels("a", "stale", discovery, selection)).rejects.toThrow();
+  expect(bridge.writeClaudeModels).not.toHaveBeenCalled();
+  bridge.writeClaudeModels.mockRejectedValue(new Error("Conflict"));
+  await expect(useClaudeModels.getState().syncModels("a", "r1", discovery, selection)).rejects.toThrow("Conflict");
+  expect(useClaudeModels.getState().data).toEqual(before);
+});

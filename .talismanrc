@@ -12,13 +12,20 @@ fileignoreconfig:
   - filename: pnpm-lock.yaml
     checksum: ecce139f1b6d49ad2d32426eb60e6971cd44f88c8980ab55a5e8e14878f7813b
   - filename: docs/SELECTIVE_PORT_STATUS.md
-    checksum: 7cde9aa945dc747af3f812ddd5d335e91c66916fc88716f97c915c1ba2a321a1
+    checksum: db1020845b6a887fcd092ea69c015310e8144cab42bbd6f084766d0e6b1b9af6
   - filename: src/lib/tauri-api.ts
-    checksum: 5fc282f7f6b291c2c10908a8b87136962c9a7cd23dee527144f65df3feec1453
+    checksum: a4aad312ed52a6f2d826fc6a476df4809a41867b8e8781c7fc00c9c3107491ae
   - filename: src/hooks/useModalFocus.ts
     checksum: e1ee00229f045304274fbe3f192dc38a1a40ea9f51bcde567023fa9eb8c045f0
   - filename: src-tauri/src/claude/models.rs
-    checksum: 085449ab4054e20ac06281ad8035db87cdc8a7f958bbf0d849c52a025c96fac2
+    checksum: 1ba7961966fdb1c74c80e9a54441226460618b1acceed0c225f633dcd45c24d5
   - filename: tests/unit/claude-models.test.ts
     checksum: 3ca861915e3f775eff8ae921a527ddfcda08bdc60c1e99219d33c647b56476c7
+  # Reviewed: authentication field names, React list keys, and local fixture credential.
+  - filename: src/lib/claude/models.ts
+    checksum: de10650883cc671e02616be30108ffceeceae66af0525c2915ab279b83542bf0
+  - filename: src-tauri/src/claude/model_discovery_tests.rs
+    checksum: 044d20ef81d87aee760062bd81c1bcfd5da6ea465029fbfea87406abfee0f162
+  - filename: src/app/models/page.tsx
+    checksum: 5a9298a3f02aa902f229647b31e924a07382ec70544bccd39c9c09fffa5b45ef
 version: "1.0"

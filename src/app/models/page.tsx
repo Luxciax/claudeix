@@ -25,6 +25,7 @@ import { resolveModelMetaOrFallback } from "@/lib/model-icon";
 import { useT } from "@/lib/i18n";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useModalFocus } from "@/hooks/useModalFocus";
+import { diffModels, type ModelDiscovery } from "@/lib/claude/model-sync";
 import {
   CLAUDE_API_TYPES,
   type ClaudeCustomModelDef as CustomModelDef,
@@ -40,11 +41,25 @@ import {
 
 const spring = { type: "spring" as const, stiffness: 320, damping: 28 };
 
+type FetchPreview = {
+  providerId: string;
+  models: string[];
+  selected: string[];
+  existing: string[];
+  notReturned: string[];
+  revision: string;
+  discovery: ModelDiscovery;
+  removable: string[];
+  changed: { id: string; before?: string; after?: string }[];
+  remove: string[];
+  updateMetadata: boolean;
+};
+
 export default function ModelsPage() {
   const t = useT();
 
   const claudeModelsStore = useClaudeModels();
-  const [confirmation, setConfirmation] = useState<{ title: string; run: () => Promise<void> } | null>(null);
+  const [confirmation, setConfirmation] = useState<{ title: string; detail?: string; run: () => Promise<void> } | null>(null);
   const customProviders = claudeModelsStore.data.providers;
   const customLoaded = claudeModelsStore.loaded;
   const enabledModels = claudeModelsStore.data.enabledModels;
@@ -58,14 +73,7 @@ export default function ModelsPage() {
     { providerId: string; model: CustomModelDef } | null
   >(null);
   const [fetchingProviderId, setFetchingProviderId] = useState<string | null>(null);
-  const [fetchResult, setFetchResult] = useState<{
-    providerId: string;
-    models: string[];
-    selected: string[];
-    existing: string[];
-    notReturned: string[];
-    revision: string;
-  } | null>(null);
+  const [fetchResult, setFetchResult] = useState<FetchPreview | null>(null);
   const fetchGeneration = useRef(0);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -160,17 +168,24 @@ export default function ModelsPage() {
     setFetchingProviderId(providerId);
     setFetchError(null);
     try {
-      const list = await claudeModelsStore.fetchModels(provider.baseUrl, provider.api, provider.apiKey);
+      const discovery = await claudeModelsStore.fetchModels(provider.baseUrl, provider.api, provider.apiKey);
       if (generation !== fetchGeneration.current || useClaudeModels.getState().revision !== revision) return;
-      const existing = new Set(provider.models.map((m) => m.id));
-      const selectable = list.filter((id) => !existing.has(id));
+      const diff = diffModels(provider.models, discovery);
+      const selectable = diff.added.map(model => model.id);
       setFetchResult({
         providerId,
         models: selectable,
         selected: selectable,
-        existing: list.filter((id) => existing.has(id)),
-        notReturned: provider.models.filter((m) => !list.includes(m.id)).map((m) => m.id),
+        existing: diff.existing.map(model => model.id),
+        notReturned: diff.notReturned.map(model => model.id),
         revision,
+        discovery,
+        removable: discovery.complete && discovery.models.length > 0
+          ? diff.notReturned.filter(model => model.provenance === "discovered").map(model => model.id) : [],
+        changed: diff.changed.map(model => ({ id: model.id, before: model.name,
+          after: discovery.models.find(remote => remote.id === model.id)?.name })),
+        remove: [],
+        updateMetadata: false,
       });
     } catch (e) {
       if (generation === fetchGeneration.current) setFetchError(String(e));
@@ -184,18 +199,17 @@ export default function ModelsPage() {
     if (useClaudeModels.getState().revision !== fetchResult.revision) {
       setFetchError("配置已变化，请重新拉取模型并预览"); return;
     }
-    const provider = customProviders[fetchResult.providerId];
-    if (!provider) return;
-    await claudeModelsStore.addModels(
-      fetchResult.providerId,
-      {
-        baseUrl: provider.baseUrl,
-        api: provider.api,
-        apiKey: provider.apiKey,
-      },
-      fetchResult.selected.map((id) => ({ id, name: id, provenance: "discovered" }))
-    );
-    setFetchResult(null);
+    const preview = fetchResult;
+    const apply = async () => {
+      await claudeModelsStore.syncModels(preview.providerId, preview.revision, preview.discovery, {
+        add: preview.selected, remove: preview.remove, updateMetadata: preview.updateMetadata,
+      });
+      setFetchResult(null);
+    };
+    if (preview.remove.length) {
+      setConfirmation({ title: `从 ${preview.providerId} 移除所选模型`, run: apply,
+        detail: preview.remove.join("、") + "。已启用的引用也会移除；当前选择可能失效，需要重新选择。" });
+    } else await apply();
   };
 
   const filteredProviderEntries = useMemo(() => {
@@ -596,7 +610,7 @@ export default function ModelsPage() {
       </div>
 
       {/* Dialogs */}
-      {confirmation && <ConfirmDialog title={confirmation.title} message="确认执行此操作？" danger onConfirm={confirmation.run} onCancel={() => setConfirmation(null)} />}
+      {confirmation && <ConfirmDialog title={confirmation.title} message="确认执行此操作？" detail={confirmation.detail} danger onConfirm={confirmation.run} onCancel={() => setConfirmation(null)} />}
       <ProviderDialog
         open={addingProvider}
         onClose={() => setAddingProvider(false)}
@@ -638,6 +652,7 @@ export default function ModelsPage() {
           result={fetchResult}
           onClose={() => setFetchResult(null)}
           onChangeSelected={(ids) => setFetchResult({ ...fetchResult, selected: ids })}
+          onChangeOptions={(options) => setFetchResult({ ...fetchResult, ...options })}
           onAdd={() => void handleAddFetched().catch((error) => setFetchError(String(error)))}
         />
       )}
@@ -892,11 +907,13 @@ function FetchDialog({
   result,
   onClose,
   onChangeSelected,
+  onChangeOptions,
   onAdd,
 }: {
-  result: { providerId: string; models: string[]; selected: string[]; existing: string[]; notReturned: string[]; revision: string };
+  result: FetchPreview;
   onClose: () => void;
   onChangeSelected: (ids: string[]) => void;
+  onChangeOptions: (options: Partial<Pick<FetchPreview, "remove" | "updateMetadata">>) => void;
   onAdd: () => void;
 }) {
   const t = useT();
@@ -938,15 +955,25 @@ function FetchDialog({
       actions={
         <>
           <GroupButton onClick={onClose}>{t("models.cancel")}</GroupButton>
-          <GroupButton primary onClick={onAdd} disabled={result.selected.length === 0}>
-            {t("models.addAllSelected", { n: result.selected.length })}
+          <GroupButton primary onClick={onAdd} disabled={!result.selected.length && !result.remove.length && !(result.updateMetadata && result.changed.length)}>
+            应用所选变更
           </GroupButton>
         </>
       }
     >
       <p>新增 {result.models.length} · 已存在 {result.existing.length} · 本次未返回 {result.notReturned.length}</p>
       {result.existing.length > 0 && <details><summary>已存在（保留元数据）</summary>{result.existing.join("、")}</details>}
-      {result.notReturned.length > 0 && <details><summary>本次未返回（全部保留）</summary><p>{result.notReturned.join("、")}</p><p>列表可能按权限过滤或未完整返回；不会自动删除本地模型。</p></details>}
+      {!result.discovery.complete && <p role="status">Provider 未声明列表完整，所有本地模型均保留。</p>}
+      {result.changed.length > 0 && <details><summary>名称元数据变化（默认保留本地定制）</summary>
+        {result.changed.map(model => <p key={model.id}>{model.id}：{model.before ?? "未设置"} → {model.after}</p>)}
+        <label><input type="checkbox" checked={result.updateMetadata} onChange={event => onChangeOptions({ updateMetadata: event.target.checked })} />更新以上名称，保留其他字段</label>
+      </details>}
+      {result.notReturned.length > 0 && <details><summary>本次未返回（默认全部保留）</summary>
+        <p>仅完整非空列表中，曾由拉取添加的模型可选择移除；手动及未知来源模型保留。</p>
+        {result.notReturned.map(id => <label key={id} className="block"><input type="checkbox" disabled={!result.removable.includes(id)}
+          checked={result.remove.includes(id)} onChange={event => onChangeOptions({ remove: event.target.checked
+            ? [...result.remove, id] : result.remove.filter(item => item !== id) })} />移除 {id}</label>)}
+      </details>}
       <div className="mb-3 flex items-center gap-2">
         <div
           className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-3 py-2"

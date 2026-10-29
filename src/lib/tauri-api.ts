@@ -113,7 +113,7 @@ export const api = {
   writeClaudeModels: (content: string, expectedRevision: string) =>
     invoke<ClaudeSettingsFile & { revision: string }>("claude_models_write", { content, expectedRevision }),
   fetchClaudeModels: (baseUrl: string, api: string, apiKey?: string) =>
-    invoke<string[]>("claude_models_fetch", { baseUrl, api, apiKey: apiKey ?? null }),
+    invoke<import("./claude/model-sync").ModelDiscovery>("claude_models_fetch", { baseUrl, api, apiKey: apiKey ?? null }),
   readClaudeSettings: (scope: "global" | "project", workspaceRoot?: string | null) =>
     invoke<ClaudeSettingsFile>("claude_settings_read", {
       scope,

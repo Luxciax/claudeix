@@ -283,7 +283,10 @@ pub async fn claude_models_fetch(
     base_url: String,
     api: String,
     api_key: Option<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<ModelDiscovery, String> {
+    if !matches!(api.as_str(), "anthropic-messages" | "anthropic-auth-token") {
+        return Err("unsupported discovery authentication".into());
+    }
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("Base URL is required for model discovery".to_string());
@@ -294,54 +297,101 @@ pub async fn claude_models_fetch(
         format!("{base}/v1/models")
     };
 
+    let url = reqwest::Url::parse(&url).map_err(|_| "invalid discovery URL")?;
+    if !matches!(url.scheme(), "https" | "http") || !url.username().is_empty() || url.password().is_some() {
+        return Err("discovery requires an HTTP(S) URL without embedded credentials".into());
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("cannot build HTTP client: {error}"))?;
-    let mut request = client.get(url).header("anthropic-version", "2023-06-01");
-    if let Some(key) = api_key.as_deref().filter(|value| !value.trim().is_empty()) {
-        request = match api.as_str() {
-            "anthropic-messages" => request.header("x-api-key", key.trim()),
-            "anthropic-auth-token" => request.bearer_auth(key.trim()),
-            _ => return Err("unsupported discovery authentication".into()),
-        };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut after: Option<String> = None;
+    let mut cursors = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    for _ in 0..50 {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())
+            .ok_or("model discovery timed out")?;
+        let mut page_url = url.clone();
+        page_url.query_pairs_mut().append_pair("limit", "100");
+        if let Some(cursor) = &after { page_url.query_pairs_mut().append_pair("after_id", cursor); }
+        let mut request = client.get(page_url).timeout(remaining).header("anthropic-version", "2023-06-01");
+        if let Some(key) = api_key.as_deref().filter(|value| !value.trim().is_empty()) {
+            request = if api == "anthropic-messages" { request.header("x-api-key", key.trim()) }
+                else { request.bearer_auth(key.trim()) };
+        }
+        let mut response = request.send().await.map_err(|_| "model discovery request failed")?;
+        if !response.status().is_success() {
+            return Err(format!("provider returned HTTP {}", response.status()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "model discovery response failed")? {
+            total_bytes += chunk.len();
+            if total_bytes > 4 * 1024 * 1024 { return Err("model discovery response exceeds size limit".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "provider returned invalid JSON")?;
+        let page = parse_discovery_page(&value)?;
+        for model in page.models {
+            if seen.insert(model.id.clone()) { models.push(model); }
+        }
+        if models.len() > 10_000 { return Err("model discovery exceeds model limit".into()); }
+        match page.has_more {
+            Some(true) => {
+                let cursor = page.next.ok_or("paginated response is missing its cursor")?;
+                if !cursors.insert(cursor.clone()) { return Err("provider repeated a pagination cursor".into()); }
+                after = Some(cursor);
+            }
+            end => return Ok(ModelDiscovery { models, complete: end == Some(false) }),
+        }
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("model discovery request failed: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("provider returned HTTP {status}"));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| format!("provider returned invalid JSON: {error}"))?;
+    Err("model discovery exceeds page limit".into())
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiscoveredModel {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct ModelDiscovery {
+    models: Vec<DiscoveredModel>,
+    complete: bool,
+}
+struct DiscoveryPage {
+    models: Vec<DiscoveredModel>,
+    has_more: Option<bool>,
+    next: Option<String>,
+}
+fn parse_discovery_page(value: &serde_json::Value) -> Result<DiscoveryPage, String> {
     let list = value
         .get("data")
         .and_then(serde_json::Value::as_array)
         .or_else(|| value.get("models").and_then(serde_json::Value::as_array))
         .ok_or_else(|| "provider response has no data/models array".to_string())?;
 
-    let mut ids = Vec::new();
+    let mut models = Vec::new();
     for item in list {
         let id = item
             .get("id")
             .and_then(serde_json::Value::as_str)
             .or_else(|| item.get("name").and_then(serde_json::Value::as_str));
-        if let Some(id) = id {
-            let id = id.trim_start_matches("models/").trim();
-            if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
-                ids.push(id.to_string());
-            }
-        }
+        let id = id.filter(|id| !id.trim().is_empty()).ok_or("model list contains an invalid model id")?;
+        models.push(DiscoveredModel { id: id.to_string(), name: item.get("display_name").or_else(|| item.get("displayName"))
+            .and_then(serde_json::Value::as_str).map(str::to_string) });
     }
-    if ids.is_empty() {
-        return Err("provider returned an empty model list".to_string());
-    }
-    Ok(ids)
+    let has_more = match value.get("has_more") {
+        None => None,
+        Some(value) => Some(value.as_bool().ok_or("has_more must be a boolean")?),
+    };
+    let next = value.get("last_id").and_then(serde_json::Value::as_str)
+        .map(str::to_string).or_else(|| models.last().map(|model| model.id.clone()));
+    if has_more == Some(true) && models.is_empty() { return Err("empty intermediate model page".into()); }
+    Ok(DiscoveryPage { models, has_more, next })
 }
 
 pub fn configure_runtime_provider(
@@ -490,3 +540,7 @@ mod tests {
         assert!(parse_catalog(&serde_json::to_string(&catalog).unwrap()).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "model_discovery_tests.rs"]
+mod model_discovery_tests;
