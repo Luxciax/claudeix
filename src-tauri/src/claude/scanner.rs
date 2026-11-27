@@ -15,9 +15,14 @@ fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
             collect_jsonl(&path, out);
-        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+        } else if file_type.is_file()
+            && path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+        {
             let is_subagent = path
                 .file_stem()
                 .and_then(|value| value.to_str())
